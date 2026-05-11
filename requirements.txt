@@ -2,3 +2,9 @@ torch>=1.6.0
 torchcontrib
 numpy
 soundfile
+torchaudio
+transformers>=4.40
+scipy
+mamba-ssm>=2.0
+causal-conv1d>=1.2
+encodec>=0.1.1

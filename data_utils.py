@@ -4,6 +4,9 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset
 
+from codec_augment import CodecAugmentor
+from env_augment import EnvironmentAugmentor
+
 ___author__ = "Hemlata Tak, Jee-weon Jung"
 __email__ = "tak@eurecom.fr, jeeweon.jung@navercorp.com"
 
@@ -60,20 +63,48 @@ def pad_random(x: np.ndarray, max_len: int = 64600):
 
 
 class Dataset_ASVspoof2019_train(Dataset):
-    def __init__(self, list_IDs, labels, base_dir):
+    def __init__(self, list_IDs, labels, base_dir, codec_augment=False,
+                 codec_config=None):
         """self.list_IDs	: list of strings (each string: utt key),
-           self.labels      : dictionary (key: utt key, value: label integer)"""
+           self.labels      : dictionary (key: utt key, value: label integer)
+           codec_augment    : if True, apply random codec compression
+           codec_config     : dict with codec augmentation settings"""
         self.list_IDs = list_IDs
         self.labels = labels
         self.base_dir = base_dir
         self.cut = 64600  # take ~4 sec audio (64600 samples)
+
+        self.codec_augment = codec_augment
+        if self.codec_augment:
+            cfg = codec_config or {}
+            self.codec_augmentor = CodecAugmentor(
+                codecs=cfg.get("codecs", ["mp3", "opus"]),
+                prob=cfg.get("prob", 0.5),
+            )
+            
+        # Environment augmentation
+        self.env_augment = cfg.get("env_augment", False) if codec_config else False
+        if self.env_augment:
+            self.env_augmentor = EnvironmentAugmentor(
+                is_mock=cfg.get("is_mock", True),
+                prob=cfg.get("env_prob", 0.5)
+            )
 
     def __len__(self):
         return len(self.list_IDs)
 
     def __getitem__(self, index):
         key = self.list_IDs[index]
-        X, _ = sf.read(str(self.base_dir / f"flac/{key}.flac"))
+        X, fs = sf.read(str(self.base_dir / f"flac/{key}.flac"))
+
+        # Apply environment augmentation
+        if hasattr(self, 'env_augmentor') and self.env_augment:
+            X = self.env_augmentor.augment(X, sr=fs)
+
+        # Apply codec augmentation before padding (on real-length audio)
+        if self.codec_augment:
+            X = self.codec_augmentor.augment(X, sr=fs)
+
         X_pad = pad_random(X, self.cut)
         x_inp = Tensor(X_pad)
         y = self.labels[key]
