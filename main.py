@@ -26,6 +26,8 @@ from data_utils import (Dataset_ASVspoof2019_train,
                         Dataset_ASVspoof2019_devNeval, genSpoof_list)
 from evaluation import calculate_tDCF_EER
 from utils import create_optimizer, seed_worker, set_seed, str_to_bool
+from tta import TestTimeAdaptor
+from adv_augment import AdversarialAugmentor
 
 warnings.filterwarnings("ignore", category=FutureWarning)
 
@@ -97,7 +99,8 @@ def main(args: argparse.Namespace) -> None:
         print("Model loaded : {}".format(config["model_path"]))
         print("Start evaluation...")
         produce_evaluation_file(eval_loader, model, device,
-                                eval_score_path, eval_trial_path)
+                                eval_score_path, eval_trial_path, 
+                                use_tta=args.tta)
         calculate_tDCF_EER(cm_scores_file=eval_score_path,
                            asv_score_file=database_path /
                            config["asv_score_path"],
@@ -132,7 +135,8 @@ def main(args: argparse.Namespace) -> None:
         running_loss = train_epoch(trn_loader, model, optimizer, device,
                                    scheduler, config)
         produce_evaluation_file(dev_loader, model, device,
-                                metric_path/"dev_score.txt", dev_trial_path)
+                                metric_path/"dev_score.txt", dev_trial_path,
+                                use_tta=args.tta)
         dev_eer, dev_tdcf = calculate_tDCF_EER(
             cm_scores_file=metric_path/"dev_score.txt",
             asv_score_file=database_path/config["asv_score_path"],
@@ -154,7 +158,8 @@ def main(args: argparse.Namespace) -> None:
             # do evaluation whenever best model is renewed
             if str_to_bool(config["eval_all_best"]):
                 produce_evaluation_file(eval_loader, model, device,
-                                        eval_score_path, eval_trial_path)
+                                        eval_score_path, eval_trial_path,
+                                        use_tta=args.tta)
                 eval_eer, eval_tdcf = calculate_tDCF_EER(
                     cm_scores_file=eval_score_path,
                     asv_score_file=database_path / config["asv_score_path"],
@@ -186,7 +191,7 @@ def main(args: argparse.Namespace) -> None:
         optimizer_swa.swap_swa_sgd()
         optimizer_swa.bn_update(trn_loader, model, device=device)
     produce_evaluation_file(eval_loader, model, device, eval_score_path,
-                            eval_trial_path)
+                            eval_trial_path, use_tta=args.tta)
     eval_eer, eval_tdcf = calculate_tDCF_EER(cm_scores_file=eval_score_path,
                                              asv_score_file=database_path /
                                              config["asv_score_path"],
@@ -248,9 +253,15 @@ def get_loader(
                                             is_eval=False)
     print("no. training files:", len(file_train))
 
+    # Codec augmentation settings
+    codec_augment = str_to_bool(config.get("codec_augment", "False"))
+    codec_config = config.get("codec_config", None)
+
     train_set = Dataset_ASVspoof2019_train(list_IDs=file_train,
                                            labels=d_label_trn,
-                                           base_dir=trn_database_path)
+                                           base_dir=trn_database_path,
+                                           codec_augment=codec_augment,
+                                           codec_config=codec_config)
     gen = torch.Generator()
     gen.manual_seed(seed)
     trn_loader = DataLoader(train_set,
@@ -293,7 +304,8 @@ def produce_evaluation_file(
     model,
     device: torch.device,
     save_path: str,
-    trial_path: str) -> None:
+    trial_path: str,
+    use_tta: bool = False) -> None:
     """Perform evaluation and save the score to a file"""
     model.eval()
     with open(trial_path, "r") as f_trl:
@@ -302,9 +314,16 @@ def produce_evaluation_file(
     score_list = []
     for batch_x, utt_id in data_loader:
         batch_x = batch_x.to(device)
-        with torch.no_grad():
-            _, batch_out = model(batch_x)
+        
+        if use_tta:
+            tta = TestTimeAdaptor()
+            _, batch_out = tta.adapt_and_predict(model, batch_x)
             batch_score = (batch_out[:, 1]).data.cpu().numpy().ravel()
+        else:
+            with torch.no_grad():
+                _, batch_out = model(batch_x)
+                batch_score = (batch_out[:, 1]).data.cpu().numpy().ravel()
+                
         # add outputs
         fname_list.extend(utt_id)
         score_list.extend(batch_score.tolist())
@@ -334,12 +353,25 @@ def train_epoch(
     # set objective (Loss) functions
     weight = torch.FloatTensor([0.1, 0.9]).to(device)
     criterion = nn.CrossEntropyLoss(weight=weight)
+    
+    adv_aug = str_to_bool(config.get("adv_augment", "False"))
+    if adv_aug:
+        augmentor = AdversarialAugmentor(
+            model=model, 
+            epsilon=config.get("adv_epsilon", 0.001),
+            prob=config.get("adv_prob", 0.5)
+        )
+        
     for batch_x, batch_y in trn_loader:
         batch_size = batch_x.size(0)
         num_total += batch_size
         ii += 1
         batch_x = batch_x.to(device)
         batch_y = batch_y.view(-1).type(torch.int64).to(device)
+        
+        if adv_aug:
+            batch_x = augmentor.generate(batch_x, batch_y)
+            
         _, batch_out = model(batch_x, Freq_aug=str_to_bool(config["freq_aug"]))
         batch_loss = criterion(batch_out, batch_y)
         running_loss += batch_loss.item() * batch_size
@@ -379,11 +411,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--eval",
         action="store_true",
-        help="when this flag is given, evaluates given model and exit")
+        default=False,
+        help="eval mode")
     parser.add_argument("--comment",
                         type=str,
                         default=None,
-                        help="comment to describe the saved model")
+                        help="Comment to describe the saved model")
+    parser.add_argument("--tta",
+                        action="store_true",
+                        default=False,
+                        help="Enable Test-Time Adaptation during evaluation")
     parser.add_argument("--eval_model_weights",
                         type=str,
                         default=None,
